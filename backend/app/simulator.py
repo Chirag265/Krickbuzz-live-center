@@ -21,11 +21,25 @@ from app.ws_hub import ws_hub
 
 logger = logging.getLogger("krikbuzz.sim")
 
-SIM_ENABLED = os.getenv("SIM_ENABLED", "true").strip().lower() == "true"
-SIM_INTERVAL_SECONDS = max(0.5, float(os.getenv("SIM_INTERVAL_SECONDS", "6.0")))
-SIM_OVER_BREAK_SECONDS = max(0.0, float(os.getenv("SIM_OVER_BREAK_SECONDS", "8.0")))
-RESET_PAUSE_SECONDS = max(1.0, float(os.getenv("SIM_RESET_PAUSE_SECONDS", "8.0")))
-SIM_JITTER_RATIO = 0.2
+
+def _env_float(name: str, default: float, min_value: float = 0.0) -> float:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(min_value, float(raw))
+    except ValueError:
+        return default
+
+
+SIM_ENABLED = os.getenv("SIM_ENABLED", "true").strip().lower() in ("true", "1", "yes", "on")
+# Default 2.7s keeps cadence smooth and strictly <= 3.0s even if env var is unset
+SIM_INTERVAL_SECONDS = _env_float("SIM_INTERVAL_SECONDS", 2.7, min_value=0.5)
+# Default 0.0s avoids pushing over transitions past the 3s delivery rule
+SIM_OVER_BREAK_SECONDS = _env_float("SIM_OVER_BREAK_SECONDS", 0.0, min_value=0.0)
+RESET_PAUSE_SECONDS = _env_float("SIM_RESET_PAUSE_SECONDS", 8.0, min_value=1.0)
+# Tight jitter prevents rapid 2.0s bursts while never exceeding SIM_INTERVAL_SECONDS
+SIM_JITTER_RATIO = min(0.5, _env_float("SIM_JITTER_RATIO", 0.05, min_value=0.0))
 
 # Realistic T20 delivery outcome weights (sum = 100.0)
 OUTCOMES = [
@@ -308,6 +322,15 @@ def _persist_next_ball(match_id: str, override: dict | None) -> tuple[dict, dict
         db.close()
 
 
+def roll_toss(team_a: str, team_b: str) -> tuple[str, str, str]:
+    """Returns (toss_winner, toss_decision, batting_first)."""
+    toss_winner = random.choice([team_a, team_b])
+    toss_decision = random.choice(["bat", "bowl"])
+    other = team_b if toss_winner == team_a else team_a
+    batting_first = toss_winner if toss_decision == "bat" else other
+    return toss_winner, toss_decision, batting_first
+
+
 def _reset_demo_match(match_id: str) -> None:
     db: Session = SessionLocal()
     try:
@@ -336,14 +359,6 @@ def _reset_demo_match(match_id: str) -> None:
         raise
     finally:
         db.close()
-
-def roll_toss(team_a: str, team_b: str) -> tuple[str, str, str]:
-    """Returns (toss_winner, toss_decision, batting_first)."""
-    toss_winner = random.choice([team_a, team_b])
-    toss_decision = random.choice(["bat", "bowl"])
-    other = team_b if toss_winner == team_a else team_a
-    batting_first = toss_winner if toss_decision == "bat" else other
-    return toss_winner, toss_decision, batting_first        
 
 
 async def _reset_demo_match_safe(match_id: str) -> None:
@@ -406,7 +421,7 @@ async def run_demo_simulator() -> None:
         return
 
     logger.info(
-        "Starting always-live 'demo' simulator (interval=%.1fs ±%d%%, over_break=%.1fs, reset_pause=%.1fs).",
+        "Starting always-live 'demo' simulator (interval=%.2fs, jitter=-%d%%, over_break=%.1fs, reset_pause=%.1fs).",
         SIM_INTERVAL_SECONDS,
         int(SIM_JITTER_RATIO * 100),
         SIM_OVER_BREAK_SECONDS,
@@ -414,7 +429,9 @@ async def run_demo_simulator() -> None:
     )
     while True:
         try:
+            tick_start = time.monotonic()
             result = await simulate_one_ball("demo")
+            tick_elapsed = time.monotonic() - tick_start
             if result is None:
                 await asyncio.sleep(RESET_PAUSE_SECONDS)
                 await _reset_demo_match_safe("demo")
@@ -431,12 +448,15 @@ async def run_demo_simulator() -> None:
                 await _reset_demo_match_safe("demo")
                 continue
 
-            if events.get("over_completed"):
+            # Only pause for over breaks when explicitly configured > 0;
+            # otherwise keep normal ball cadence so over transitions never fire instantly (0s gap).
+            if events.get("over_completed") and SIM_OVER_BREAK_SECONDS > 0:
                 sleep_for = SIM_OVER_BREAK_SECONDS
             else:
-                sleep_for = SIM_INTERVAL_SECONDS * random.uniform(
-                    1.0 - SIM_JITTER_RATIO, 1.0 + SIM_JITTER_RATIO
+                target_gap = SIM_INTERVAL_SECONDS * random.uniform(
+                    1.0 - SIM_JITTER_RATIO, 1.0
                 )
+                sleep_for = max(0.25, target_gap - tick_elapsed)
         except asyncio.CancelledError:
             logger.info("Demo simulator stopped.")
             raise

@@ -55,6 +55,13 @@ export default function App() {
   const [user, setUser] = useState(null);
   const [authModal, setAuthModal] = useState({ open: false, mode: "login" });
 
+  const [installPrompt, setInstallPrompt] = useState(null);
+  const [isStandalone, setIsStandalone] = useState(() =>
+    typeof window !== "undefined"
+      ? window.matchMedia("(display-mode: standalone)").matches
+      : false
+  );
+
   const [isDesktop, setIsDesktop] = useState(() =>
     typeof window !== "undefined" ? window.matchMedia("(min-width: 960px)").matches : false
   );
@@ -85,6 +92,23 @@ export default function App() {
     const onChange = (e) => setIsDesktop(e.matches);
     mq.addEventListener("change", onChange);
     return () => mq.removeEventListener("change", onChange);
+  }, []);
+
+  useEffect(() => {
+    const onBeforeInstall = (e) => {
+      e.preventDefault();
+      setInstallPrompt(e);
+    };
+    const onInstalled = () => {
+      setInstallPrompt(null);
+      setIsStandalone(true);
+    };
+    window.addEventListener("beforeinstallprompt", onBeforeInstall);
+    window.addEventListener("appinstalled", onInstalled);
+    return () => {
+      window.removeEventListener("beforeinstallprompt", onBeforeInstall);
+      window.removeEventListener("appinstalled", onInstalled);
+    };
   }, []);
 
   useEffect(() => {
@@ -184,6 +208,32 @@ export default function App() {
     });
   }, []);
 
+  const handleCloseAuth = useCallback(() => {
+    setAuthModal((prev) => ({ ...prev, open: false }));
+  }, []);
+
+  const handleNeedAuth = useCallback((mode = "login") => {
+    setAuthModal({ open: true, mode });
+  }, []);
+
+  const handleAuthSuccess = useCallback((newToken, newUser) => {
+    saveStoredToken(newToken);
+    setToken(newToken);
+    setUser(newUser);
+  }, []);
+
+  const handleInstallApp = useCallback(async () => {
+    if (!installPrompt) return;
+    try {
+      await installPrompt.prompt();
+      await installPrompt.userChoice;
+    } catch {
+      // Ignore dismissed or browser-blocked prompt errors
+    } finally {
+      setInstallPrompt(null);
+    }
+  }, [installPrompt]);
+
   const { scoreboard, balls, connStatus, error: wsError } = useMatchSocket(matchId, {
     onChat: handleChatEvent,
     onLeaderboard: handleLeaderboardEvent,
@@ -206,12 +256,6 @@ export default function App() {
   }, [scoreboard, refreshMyPredictions, refreshLeaderboard]);
 
   const selectedInnings = pinnedInnings ?? (scoreboard?.innings || 1);
-
-  function handleAuthSuccess(newToken, newUser) {
-    saveStoredToken(newToken);
-    setToken(newToken);
-    setUser(newUser);
-  }
 
   function handleLogout() {
     saveStoredToken("");
@@ -264,6 +308,16 @@ export default function App() {
             {connStatus}
           </div>
 
+          {installPrompt && !isStandalone && (
+            <button
+              type="button"
+              className="btn-ghost-sm"
+              onClick={handleInstallApp}
+            >
+              Install app
+            </button>
+          )}
+
           {user ? (
             <>
               <span className="user-pill">
@@ -279,14 +333,14 @@ export default function App() {
               <button
                 type="button"
                 className="btn-ghost-sm"
-                onClick={() => setAuthModal({ open: true, mode: "login" })}
+                onClick={() => handleNeedAuth("login")}
               >
                 Log in
               </button>
               <button
                 type="button"
                 className="btn-primary-sm"
-                onClick={() => setAuthModal({ open: true, mode: "signup" })}
+                onClick={() => handleNeedAuth("signup")}
               >
                 Sign up
               </button>
@@ -441,7 +495,7 @@ export default function App() {
                 setPredictions((prev) => [...prev, newPred]);
                 refreshLeaderboard();
               }}
-              onNeedAuth={(mode) => setAuthModal({ open: true, mode })}
+              onNeedAuth={handleNeedAuth}
             />
           </div>
 
@@ -473,7 +527,7 @@ export default function App() {
               loading={chatLoading}
               error={chatError}
               onMessageSent={handleChatEvent}
-              onNeedAuth={(mode) => setAuthModal({ open: true, mode })}
+              onNeedAuth={handleNeedAuth}
             />
           </div>
 
@@ -491,7 +545,7 @@ export default function App() {
       <AuthModal
         open={authModal.open}
         initialMode={authModal.mode}
-        onClose={() => setAuthModal((prev) => ({ ...prev, open: false }))}
+        onClose={handleCloseAuth}
         onSuccess={handleAuthSuccess}
       />
     </div>

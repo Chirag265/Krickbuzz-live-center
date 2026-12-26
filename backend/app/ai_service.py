@@ -1,5 +1,7 @@
+from datetime import date, datetime, timezone
 import json
 import logging
+import random
 import re
 import time
 
@@ -11,7 +13,7 @@ from app.scorecard import _innings_teams, compute_innings_stats, compute_scorebo
 
 logger = logging.getLogger("krikbuzz.ai")
 
-GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+GROQ_URL = "[https://api.groq.com/openai/v1/chat/completions](https://api.groq.com/openai/v1/chat/completions)"
 
 _groq_client: httpx.AsyncClient | None = None
 
@@ -33,7 +35,7 @@ async def close_groq_client() -> None:
         _groq_client = None
 
 
-# Fast word-boundary fallback filter (catches blatant abuse even if Groq times out)
+# Fast word-boundary fallback filter (catches blatant abuse even if Groq times out or backs off)
 _ABUSE_PATTERN = re.compile(
     r"\b("
     r"fuck|fucking|fucker|shit|bitch|asshole|bastard|dickhead|motherfucker|"
@@ -43,12 +45,60 @@ _ABUSE_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+# Quota & 429 circuit-breaker state (protects Ask AI & chat moderation on Groq Free Tier)
+_groq_backoff_until: float = 0.0
 _last_llm_commentary_ts: float = 0.0
-_COMMENTARY_COOLDOWN_SEC: float = 12.0  # ~5 RPM max; reserves quota for Ask AI & chat
+_bg_budget_day: date | None = None
+_bg_calls_used_today: int = 0
 
 
 def _groq_configured() -> bool:
     return bool(settings.GROQ_API_KEY) and settings.GROQ_API_KEY != "your-groq-api-key"
+
+
+def _in_groq_backoff() -> bool:
+    return time.monotonic() < _groq_backoff_until
+
+
+def _consume_bg_budget() -> bool:
+    """Caps background commentary + innings summary calls per UTC day."""
+    global _bg_budget_day, _bg_calls_used_today
+    if settings.LLM_BG_MAX_CALLS_PER_DAY <= 0:
+        return False
+    today = datetime.now(timezone.utc).date()
+    if _bg_budget_day != today:
+        _bg_budget_day = today
+        _bg_calls_used_today = 0
+    if _bg_calls_used_today >= settings.LLM_BG_MAX_CALLS_PER_DAY:
+        return False
+    _bg_calls_used_today += 1
+    return True
+
+
+def _handle_groq_429(resp: httpx.Response) -> None:
+    global _groq_backoff_until
+    retry_after_raw = (resp.headers.get("retry-after") or "").strip()
+    body_lower = resp.text.lower()
+    wait_sec: float | None = None
+    if retry_after_raw:
+        try:
+            wait_sec = max(15.0, min(float(retry_after_raw), 3600.0))
+        except ValueError:
+            wait_sec = None
+    if wait_sec is None:
+        if any(
+            tok in body_lower
+            for tok in ("per day", "rpd", "tpd", "tokens per day", "requests per day")
+        ):
+            wait_sec = 900.0  # 15 min pause on daily cap exhaustion
+        else:
+            wait_sec = 60.0   # 1 min pause on per-minute cap exhaustion
+    _groq_backoff_until = time.monotonic() + wait_sec
+    logger.warning(
+        "Groq API returned 429; pausing LLM calls for %.0fs: %s",
+        wait_sec,
+        resp.text[:200],
+    )
 
 
 async def _call_groq(
@@ -58,7 +108,7 @@ async def _call_groq(
     max_tokens: int = 160,
     timeout: float = 6.0,
 ) -> str | None:
-    if not _groq_configured():
+    if not _groq_configured() or _in_groq_backoff():
         return None
 
     headers = {
@@ -86,6 +136,9 @@ async def _call_groq(
     try:
         client = _get_groq_client()
         resp = await client.post(GROQ_URL, headers=headers, json=payload, timeout=timeout)
+        if resp.status_code == 429:
+            _handle_groq_429(resp)
+            return None
         if resp.status_code != 200:
             logger.warning("Groq API returned %d: %s", resp.status_code, resp.text[:200])
             return None
@@ -108,10 +161,21 @@ def _fallback_commentary(ball: dict) -> str:
     if ball["is_wicket"]:
         wtype = (ball.get("wicket_type") or "out").strip()
         if wtype.lower() == "run out":
-            return f"{label} RUN OUT! {batter} is caught short of the crease!"
-        return f"{label} WICKET! {batter} is {wtype} off {bowler}!"
+            return random.choice([
+                f"{label} RUN OUT! {batter} is caught short of the crease!",
+                f"{label} BIG BREAKTHROUGH! {batter} has to go via a run out!",
+                f"{label} Direct danger and {batter} is run out!",
+            ])
+        return random.choice([
+            f"{label} WICKET! {batter} is {wtype} off {bowler}!",
+            f"{label} GONE! {bowler} strikes — {batter} dismissed ({wtype})!",
+            f"{label} Breakthrough for {bowler}! {batter} is out {wtype}!",
+        ])
     if ball["extra_type"] == "wide":
-        return f"{label} Wide bowled by {bowler}, {ball['extras']} extra added."
+        return random.choice([
+            f"{label} Wide bowled by {bowler}, {ball['extras']} extra added.",
+            f"{label} Strays off line — wide called against {bowler}.",
+        ])
     if ball["extra_type"] == "noball":
         extra_note = f" and {ball['runs_off_bat']} off the bat" if ball["runs_off_bat"] else ""
         return f"{label} No-ball from {bowler}{extra_note}."
@@ -120,19 +184,49 @@ def _fallback_commentary(ball: dict) -> str:
 
     runs = ball["runs_off_bat"]
     if runs == 6:
-        return f"{label} SIX! {batter} clears the ropes off {bowler}."
+        return random.choice([
+            f"{label} SIX! {batter} clears the ropes off {bowler}!",
+            f"{label} MASSIVE! {batter} launches {bowler} for six!",
+            f"{label} Maximum! {batter} sends {bowler} all the way for 6!",
+        ])
     if runs == 4:
-        return f"{label} FOUR! {batter} finds the boundary off {bowler}."
+        return random.choice([
+            f"{label} FOUR! {batter} finds the boundary off {bowler}.",
+            f"{label} Crisp boundary — {batter} picks up 4 off {bowler}.",
+            f"{label} Four runs! {batter} puts {bowler} away cleanly.",
+        ])
     if runs == 0:
-        return f"{label} Dot ball, tight delivery from {bowler} to {batter}."
-    return f"{label} {runs} run{'s' if runs > 1 else ''} taken by {batter} off {bowler}."
+        return random.choice([
+            f"{label} Dot ball, tight delivery from {bowler} to {batter}.",
+            f"{label} No run — {bowler} keeps {batter} quiet.",
+            f"{label} Good control from {bowler}, dot ball to {batter}.",
+        ])
+    if runs == 1:
+        return random.choice([
+            f"{label} 1 run taken by {batter} off {bowler}.",
+            f"{label} Strike rotated — single for {batter} off {bowler}.",
+            f"{label} Quick single picked up by {batter} off {bowler}.",
+        ])
+    return random.choice([
+        f"{label} {runs} runs taken by {batter} off {bowler}.",
+        f"{label} Good running — {batter} adds {runs} runs off {bowler}.",
+    ])
 
 
 async def generate_ball_commentary(ball: dict, scoreboard: dict) -> str:
     global _last_llm_commentary_ts
+    mode = settings.LLM_COMMENTARY_MODE
+    if mode not in ("all", "wickets"):
+        return _fallback_commentary(ball)
+    if mode == "wickets" and not ball.get("is_wicket"):
+        return _fallback_commentary(ball)
+    if not _groq_configured() or _in_groq_backoff():
+        return _fallback_commentary(ball)
+
     now = time.monotonic()
-    min_gap = 4.0 if ball["is_wicket"] else _COMMENTARY_COOLDOWN_SEC
-    if not _groq_configured() or (now - _last_llm_commentary_ts) < min_gap:
+    if (now - _last_llm_commentary_ts) < settings.LLM_COMMENTARY_COOLDOWN_SEC:
+        return _fallback_commentary(ball)
+    if not _consume_bg_budget():
         return _fallback_commentary(ball)
 
     _last_llm_commentary_ts = now
@@ -157,7 +251,7 @@ async def generate_ball_commentary(ball: dict, scoreboard: dict) -> str:
     )
     text = await _call_groq(
         system_prompt=system_prompt,
-        user_prompt=json.dumps(facts),
+        user_prompt=json.dumps(facts, separators=(",", ":")),
         temperature=0.4,
         max_tokens=60,
         timeout=3.5,
@@ -331,6 +425,97 @@ def _fallback_answer(
     if fact_sheet["total_balls_recorded"] == 0:
         return "No deliveries have been bowled yet, so there are no match stats available."
 
+    if any(k in q for k in ("last ball", "latest ball", "previous ball")):
+        last_balls = fact_sheet.get("last_6_balls") or []
+        if last_balls:
+            lb = last_balls[-1]
+            if lb["is_wicket"]:
+                return (
+                    f"On ball {lb['ball']}, {lb['batter']} was dismissed "
+                    f"({lb.get('wicket_type') or 'out'}) off {lb['bowler']}."
+                )
+            return (
+                f"On ball {lb['ball']}, {lb['batter']} faced {lb['bowler']} "
+                f"for {lb['total_runs']} run{'s' if lb['total_runs'] != 1 else ''}."
+            )
+
+    if any(
+        k in q
+        for k in (
+            "highest over",
+            "highest-scoring over",
+            "highest scoring over",
+            "most runs in an over",
+            "best over",
+        )
+    ):
+        inn = fact_sheet.get("innings_2") or fact_sheet.get("innings_1")
+        if inn and inn.get("highest_scoring_over"):
+            ho = inn["highest_scoring_over"]
+            return (
+                f"The highest-scoring over in innings {inn['innings']} is over {ho['over']} "
+                f"with {ho['runs']} runs."
+            )
+
+    if re.search(r"\b(summar(y|ise|ize|ised|ized|ising|izing)|recap|overview|highlights?)\b", q) or any(
+        phrase in q
+        for phrase in (
+            "what happened in the match",
+            "what happened so far",
+            "match so far",
+            "tell me about this match",
+            "how is the match",
+        )
+    ):
+        parts: list[str] = []
+        if fact_sheet.get("toss_summary"):
+            parts.append(fact_sheet["toss_summary"])
+        inn1 = fact_sheet.get("innings_1")
+        inn2 = fact_sheet.get("innings_2")
+        if fact_sheet.get("status") == "completed" and fact_sheet.get("result"):
+            if inn1:
+                parts.append(f"{inn1['batting_team']} scored {inn1['score']} in {inn1['overs']} overs.")
+            if inn2:
+                parts.append(f"{inn2['batting_team']} scored {inn2['score']} in {inn2['overs']} overs.")
+            parts.append(fact_sheet["result"])
+        else:
+            if fact_sheet.get("current_innings") == 2 and inn1:
+                parts.append(
+                    f"Innings 1: {inn1['batting_team']} posted {inn1['score']} in {inn1['overs']} overs."
+                )
+            parts.append(
+                f"{fact_sheet['batting_team_now']} are {fact_sheet['current_score']} "
+                f"(RR {fact_sheet['current_run_rate']})."
+            )
+            if fact_sheet.get("target") is not None and fact_sheet.get("required_runs") is not None:
+                rrr = fact_sheet.get("required_rate")
+                rrr_note = f" (RRR {rrr})" if rrr is not None else ""
+                run_word = "run" if fact_sheet["required_runs"] == 1 else "runs"
+                parts.append(
+                    f"Target is {fact_sheet['target']}; {fact_sheet['batting_team_now']} need "
+                    f"{fact_sheet['required_runs']} more {run_word}{rrr_note}."
+                )
+        top_bat = fact_sheet.get("overall_top_scorer")
+        if top_bat:
+            parts.append(
+                f"Top scorer: {top_bat['name']} ({top_bat['runs']} off {top_bat['balls']}, SR {top_bat['strike_rate']})."
+            )
+        top_bowl = fact_sheet.get("overall_top_bowler")
+        if top_bowl and top_bowl.get("wickets", 0) > 0:
+            parts.append(
+                f"Leading wicket-taker: {top_bowl['name']} ({top_bowl['wickets']}/{top_bowl['runs']} in {top_bowl['overs']} overs)."
+            )
+        elif total_wickets > 0 and run_out_wickets == total_wickets:
+            parts.append(
+                f"{total_wickets} wicket{'s' if total_wickets != 1 else ''} fallen via run out."
+            )
+        return " ".join(parts)
+
+    if re.search(r"\bwho won\b", q):
+        if fact_sheet.get("status") == "completed" and fact_sheet.get("result"):
+            return fact_sheet["result"]
+        return "I cannot answer that from the available match data."
+
     if any(k in q for k in ("top scorer", "highest run", "most run", "leading run", "best bat")):
         top = fact_sheet["overall_top_scorer"]
         if top:
@@ -391,7 +576,7 @@ def _fallback_answer(
         )
 
     if re.search(r"\b(target|need|needs|needed|require|requires|required)\b", q):
-        if fact_sheet["target"]:
+        if fact_sheet["target"] is not None:
             return (
                 f"Target is {fact_sheet['target']}. "
                 f"{fact_sheet['batting_team_now']} need {fact_sheet['required_runs']} more runs."
@@ -428,13 +613,15 @@ async def answer_match_question(match: Match, balls: list[Ball], question: str) 
         "'I cannot answer that from the available match data.' "
         "Keep answers concise (1-3 sentences)."
     )
-    user_prompt = f"FACT SHEET:\n{json.dumps(fact_sheet)}\n\nQUESTION: {question}"
+    user_prompt = (
+        f"FACT SHEET:\n{json.dumps(fact_sheet, separators=(',', ':'))}\n\nQUESTION: {question}"
+    )
 
     answer = await _call_groq(
         system_prompt=system_prompt,
         user_prompt=user_prompt,
         temperature=0.0,
-        max_tokens=180,
+        max_tokens=220,
         timeout=8.0,
     )
     if answer:
@@ -471,38 +658,45 @@ async def generate_innings_highlights(match: Match, balls: list[Ball], innings: 
     stats = compute_innings_stats(inn_balls)
     bat_team, bowl_team = _innings_teams(match, innings)
 
-    summary_facts = {
-        "innings": innings,
-        "batting_team": bat_team,
-        "bowling_team": bowl_team,
-        "score": f"{stats['runs']}/{stats['wickets']}",
-        "overs": stats["overs"],
-        "run_rate": stats["run_rate"],
-        "extras": stats["extras"],
-        "top_batter": max(stats["batters"], key=lambda x: (x["runs"], -x["balls"])) if stats["batters"] else None,
-        "top_bowler": max(stats["bowlers"], key=lambda x: (x["wickets"], -x["runs"])) if stats["bowlers"] else None,
-        "highest_over": max(stats["over_totals"], key=lambda x: x["runs"]) if stats["over_totals"] else None,
-    }
-    system_prompt = (
-        "Return a valid JSON array of EXACTLY 3 short highlight strings summarizing this cricket innings. "
-        "Use ONLY numbers present in the JSON. No markdown, no extra text—just the JSON array."
+    use_llm = (
+        settings.LLM_SUMMARY_ENABLED
+        and _groq_configured()
+        and not _in_groq_backoff()
+        and _consume_bg_budget()
     )
-    raw = await _call_groq(
-        system_prompt=system_prompt,
-        user_prompt=json.dumps(summary_facts),
-        temperature=0.2,
-        max_tokens=180,
-        timeout=7.0,
-    )
-    if raw:
-        try:
-            cleaned = raw.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
-            parsed = json.loads(cleaned)
-            if isinstance(parsed, list):
-                items = [str(item).strip() for item in parsed[:3] if str(item).strip()]
-                if len(items) == 3:
-                    return items
-        except Exception:
-            pass
+    if use_llm:
+        summary_facts = {
+            "innings": innings,
+            "batting_team": bat_team,
+            "bowling_team": bowl_team,
+            "score": f"{stats['runs']}/{stats['wickets']}",
+            "overs": stats["overs"],
+            "run_rate": stats["run_rate"],
+            "extras": stats["extras"],
+            "top_batter": max(stats["batters"], key=lambda x: (x["runs"], -x["balls"])) if stats["batters"] else None,
+            "top_bowler": max(stats["bowlers"], key=lambda x: (x["wickets"], -x["runs"])) if stats["bowlers"] else None,
+            "highest_over": max(stats["over_totals"], key=lambda x: x["runs"]) if stats["over_totals"] else None,
+        }
+        system_prompt = (
+            "Return a valid JSON array of EXACTLY 3 short highlight strings summarizing this cricket innings. "
+            "Use ONLY numbers present in the JSON. No markdown, no extra text—just the JSON array."
+        )
+        raw = await _call_groq(
+            system_prompt=system_prompt,
+            user_prompt=json.dumps(summary_facts, separators=(",", ":")),
+            temperature=0.2,
+            max_tokens=180,
+            timeout=7.0,
+        )
+        if raw:
+            try:
+                cleaned = raw.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+                parsed = json.loads(cleaned)
+                if isinstance(parsed, list):
+                    items = [str(item).strip() for item in parsed[:3] if str(item).strip()]
+                    if len(items) == 3:
+                        return items
+            except Exception:
+                pass
 
     return _fallback_highlights(stats, bat_team, bowl_team)

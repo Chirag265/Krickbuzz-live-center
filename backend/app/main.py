@@ -30,10 +30,11 @@ from app.config import settings
 from app.database import Base, SessionLocal, engine, get_db
 from app.models import Ball, ChatMessage, InningsSummary, Match, Prediction, User
 from app.predictions import get_leaderboard, is_over_locked, score_completed_over
-from app.scorecard import compute_scoreboard
+from app.scorecard import compute_scoreboard, serialize_ball
 from app.simulator import (
     get_missed_ball_messages,
     register_ball_hook,
+    roll_toss,
     run_demo_simulator,
     simulate_one_ball,
     update_cached_commentary,
@@ -64,7 +65,6 @@ def _check_chat_rate_limit(user_id: int) -> None:
         )
     q.append(now)
 
-from app.simulator import roll_toss
 
 def seed_initial_data() -> None:
     db = SessionLocal()
@@ -232,9 +232,10 @@ async def handle_ball_events(ball_dict: dict, scoreboard: dict, events: dict) ->
     match_id = ball_dict["match_id"]
     seq = ball_dict["seq"]
 
-    # 1. Non-blocking 1-line AI commentary (M6a)
+    # 1. Non-blocking 1-line AI commentary (M6a) — strip large scorecards table
     try:
-        commentary = await generate_ball_commentary(ball_dict, scoreboard)
+        commentary_sb = {k: v for k, v in scoreboard.items() if k != "scorecards"}
+        commentary = await generate_ball_commentary(ball_dict, commentary_sb)
         saved = await asyncio.to_thread(_save_ball_commentary, match_id, seq, commentary)
         if saved:
             update_cached_commentary(match_id, seq, commentary)
@@ -397,7 +398,17 @@ def serialize_user(user: User) -> dict:
     }
 
 
-# --- Health & Auth Routes ---
+# --- Root, Health & Auth Routes ---
+
+@app.api_route("/", methods=["GET", "HEAD"])
+def root():
+    return {
+        "status": "ok",
+        "service": "Krikbuzz Live API",
+        "health": "/api/health",
+        "docs": "/docs",
+    }
+
 
 @app.get("/api/health")
 def health():
@@ -520,8 +531,6 @@ def get_match_balls(
     since: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
 ):
-    from app.scorecard import serialize_ball
-
     match = db.query(Match).filter(Match.id == match_id).first()
     if not match:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Match not found.")
