@@ -1,7 +1,7 @@
-    import { useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { apiRequest } from "../api";
 
-export default function AuthModal({ open, initialMode = "login", onClose, onSuccess }) {
+function AuthModal({ open, initialMode = "login", onClose, onSuccess }) {
   const [mode, setMode] = useState(initialMode); // "login" | "signup"
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
@@ -9,24 +9,64 @@ export default function AuthModal({ open, initialMode = "login", onClose, onSucc
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
 
+  const modalRef = useRef(null);
   const firstInputRef = useRef(null);
+  const onCloseRef = useRef(onClose);
+  const wasOpenRef = useRef(false);
+  const focusTimerRef = useRef(null);
+
+  const scheduleFirstInputFocus = useCallback(() => {
+    clearTimeout(focusTimerRef.current);
+    focusTimerRef.current = setTimeout(() => {
+      const active = document.activeElement;
+      const alreadyInInput =
+        active?.tagName === "INPUT" && modalRef.current?.contains(active);
+      if (!alreadyInInput) {
+        firstInputRef.current?.focus();
+      }
+    }, 20);
+  }, []);
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
+
+  useEffect(() => {
+    return () => clearTimeout(focusTimerRef.current);
+  }, []);
+
+  // Runs strictly on the false -> true open transition, never on live WS re-renders
+  useEffect(() => {
+    if (!open) {
+      clearTimeout(focusTimerRef.current);
+      wasOpenRef.current = false;
+      return;
+    }
+
+    if (!wasOpenRef.current) {
+      wasOpenRef.current = true;
+      setMode(initialMode);
+      setError("");
+      scheduleFirstInputFocus();
+    }
+  }, [open, initialMode, scheduleFirstInputFocus]);
 
   useEffect(() => {
     if (!open) return;
-    setMode(initialMode);
-    setError("");
-    const timer = setTimeout(() => firstInputRef.current?.focus(), 20);
     const onKeyDown = (e) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") onCloseRef.current?.();
     };
     window.addEventListener("keydown", onKeyDown);
-    return () => {
-      clearTimeout(timer);
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [open, initialMode, onClose]);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open]);
 
   if (!open) return null;
+
+  function switchMode(nextMode) {
+    setMode(nextMode);
+    setError("");
+    scheduleFirstInputFocus();
+  }
 
   async function handleSubmit(e) {
     e.preventDefault();
@@ -41,7 +81,7 @@ export default function AuthModal({ open, initialMode = "login", onClose, onSucc
       const data = await apiRequest(endpoint, { method: "POST", body: payload });
       setPassword("");
       onSuccess(data.token, data.user);
-      onClose();
+      onCloseRef.current?.();
     } catch (err) {
       setError(err.message);
     } finally {
@@ -54,10 +94,11 @@ export default function AuthModal({ open, initialMode = "login", onClose, onSucc
       className="modal-backdrop"
       role="presentation"
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (e.target === e.currentTarget) onCloseRef.current?.();
       }}
     >
       <div
+        ref={modalRef}
         className="modal-card"
         role="dialog"
         aria-modal="true"
@@ -70,7 +111,7 @@ export default function AuthModal({ open, initialMode = "login", onClose, onSucc
           <button
             type="button"
             className="icon-btn"
-            onClick={onClose}
+            onClick={() => onCloseRef.current?.()}
             aria-label="Close dialog"
           >
             ✕
@@ -89,7 +130,7 @@ export default function AuthModal({ open, initialMode = "login", onClose, onSucc
 
         <form onSubmit={handleSubmit} className="stack-form">
           {mode === "signup" && (
-            <label className="field">
+            <label key="name-field" className="field">
               <span>Name</span>
               <input
                 ref={firstInputRef}
@@ -104,7 +145,7 @@ export default function AuthModal({ open, initialMode = "login", onClose, onSucc
             </label>
           )}
 
-          <label className="field">
+          <label key="email-field" className="field">
             <span>Email</span>
             <input
               ref={mode === "login" ? firstInputRef : undefined}
@@ -117,7 +158,7 @@ export default function AuthModal({ open, initialMode = "login", onClose, onSucc
             />
           </label>
 
-          <label className="field">
+          <label key="password-field" className="field">
             <span>Password</span>
             <input
               type="password"
@@ -147,10 +188,7 @@ export default function AuthModal({ open, initialMode = "login", onClose, onSucc
               <button
                 type="button"
                 className="link-btn"
-                onClick={() => {
-                  setMode("signup");
-                  setError("");
-                }}
+                onClick={() => switchMode("signup")}
               >
                 Create an account
               </button>
@@ -161,10 +199,7 @@ export default function AuthModal({ open, initialMode = "login", onClose, onSucc
               <button
                 type="button"
                 className="link-btn"
-                onClick={() => {
-                  setMode("login");
-                  setError("");
-                }}
+                onClick={() => switchMode("login")}
               >
                 Log in
               </button>
@@ -175,3 +210,5 @@ export default function AuthModal({ open, initialMode = "login", onClose, onSucc
     </div>
   );
 }
+
+export default memo(AuthModal);
