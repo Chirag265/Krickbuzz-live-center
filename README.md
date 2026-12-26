@@ -4,7 +4,10 @@ A mobile-first, full-stack live cricket match centre featuring sub-50 ms WebSock
 
 ## Live Demo
 
-- **Frontend (Netlify):** `https://<your-netlify-site>.netlify.app`
+"Bonus: Offline Scorecard PWA — open DevTools → Application → Service Workers (sw.js), tick Network → Offline, and reload; or click Install in the address bar."
+
+
+- **Frontend (Netlify):** `https://krickbuzz-live-center.netlify.app`
 - **Backend API (Render):** `https://krickbuzz-live-center.onrender.com`
 - **Health Check:** `https://krickbuzz-live-center.onrender.com/api/health`
 - **Interactive API Docs:** `https://krickbuzz-live-center.onrender.com/docs`
