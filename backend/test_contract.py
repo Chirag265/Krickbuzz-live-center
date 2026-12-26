@@ -144,7 +144,14 @@ def test_ask_grounded_and_refusal():
         r1 = c.post("/api/matches/demo/ask", json={"question": "Who is the top scorer?"})
         assert r1.status_code == 200 and isinstance(r1.json().get("answer"), str)
 
-        r2 = c.post("/api/matches/demo/ask", json={"question": "Who won the toss?"})
+        r_toss = c.post("/api/matches/demo/ask", json={"question": "Who won the toss?"})
+        assert r_toss.status_code == 200
+        toss_ans = r_toss.json().get("answer", "").lower()
+        assert toss_ans and not any(
+            p in toss_ans for p in ("cannot answer", "not available", "don't have", "no data")
+        )
+
+        r2 = c.post("/api/matches/demo/ask", json={"question": "Who is the umpire?"})
         assert r2.status_code == 200
         ans = r2.json()["answer"].lower()
         assert any(p in ans for p in ("cannot answer", "not available", "don't have", "no data"))
