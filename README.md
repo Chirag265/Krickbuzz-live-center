@@ -218,3 +218,33 @@ python -c "from sqlalchemy import or_; from app.database import SessionLocal; fr
   - Build Command: `npm run build`
   - Publish Directory: `dist`
   - SPA fallback configured via `frontend/public/_redirects`
+
+## Feature Status
+
+| Requirement | Status | Notes |
+| --- | --- | --- |
+| **M1** Auth & roles (`fan` / `admin`) | Done | Bcrypt + JWT Bearer; signup forces `role="fan"` server-side; `/simulate` returns `401`/`403` for guests/fans. |
+| **M2** Live feed & cricket maths | Done | Monotonic `seq`, legal-ball overs, wides/no-balls/byes/leg-byes, run outs not credited to bowlers, full innings scorecards + crease strip. |
+| **M3** Realtime WS (<1s) + replay | Done | Live Render 50-client test: `50/50` delivered, **42.0 ms** fan-out spread, zero-gap `since=seq` reconnect replay. |
+| **M4** Over predictions & leaderboard | Done | `FOR UPDATE` locking + DB unique constraint (`409`), `10/3/0` scoring on over completion, live WS leaderboard updates. |
+| **M5** Fan chat, rate limit & moderation | Done | `5 msgs / 10s / user` (`429`) checked *before* Groq moderation (`422` on abuse). |
+| **M6** Grounded AI commentary & Q&A | Done | Non-blocking background commentary with cooldown throttling; deterministic Python fact-sheet `/ask` with clean refusal. |
+| **M7** Responsive UI & accessibility | Done | Mobile-first tabs, desktop 2-column layout, loading/empty/error states, roving-tabindex keyboard nav, ARIA labels. |
+| **G1** Multi-instance Redis Pub/Sub | Design documented | Current deploy runs single-worker (`WEB_CONCURRENCY=1`); full Redis scaling architecture documented in `ARCHITECTURE.md`. |
+| **G2** AI innings summaries (3 bullets) | Done | Persisted in `innings_summaries` and pushed over WS at innings end. |
+| **Bonus:** Offline Scorecard PWA | Done | `public/sw.js` + `localStorage` cache; verify via DevTools → Network → Offline + reload. |
+| **Bonus:** Voice "Ask the Match" | Done | Mic button via browser `SpeechRecognition` API (Chrome/Edge desktop & Android, requires internet). |
+| **Bonus:** Push notifications (wickets) | Not built | Planned next step (Web Push / VAPID). |
+
+## Test Logins
+
+- **Fan account:** Sign up freely in the UI (`Log in` → `Sign up`) with any email and password — creates a `role="fan"` account immediately.
+- **Admin account (for `POST /api/matches/demo/simulate` & Admin controls):**
+  - Seeded exclusively from `ADMIN_EMAIL` / `ADMIN_PASSWORD` environment variables (never hardcoded in source).
+  - *If evaluating admin controls:* replace these two lines with a **dedicated demo-only** admin email/password before pushing — OR keep them private and share via evaluator notes (never commit a personal password).
+
+## AI Usage Log
+
+- **Development assistance:** Used Gemini as a coding and architecture collaborator to design the FastAPI + WebSocket hub (`MatchWSHub` replay buffer), SQLAlchemy models, React components, cricket scoring engine, unit/contract tests, and deployment/debugging checklists.
+- **Manual verification & fixes:** Caught and fixed real bugs locally and on deployed Render/Netlify builds — including `config.py` env-var lookup & key rotation, `simulator.py` N+1 post-commit queries and duplicate paste issues, `AuthModal.jsx` focus stealing during live WS ticks, `BallFeed.jsx` 30-ball cap removal, run-out bowler attribution, team-aware/summary AI fallbacks, `useMatchSocket.js` offline caching, `test_unit.py` `SimpleNamespace` attributes, and `test_contract.py` `.local` email & toss assertions.
+- **Runtime AI model:** Groq API (`qwen/qwen3.8-27b`) powers live ball commentary, chat abuse moderation, grounded `/ask` phrasing over a Python fact sheet, and innings highlight summaries, with deterministic local fallbacks.
